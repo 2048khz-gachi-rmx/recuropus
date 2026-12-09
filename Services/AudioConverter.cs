@@ -16,6 +16,9 @@ public static class AudioConverter
         var ffmpegErrorBuilder = new StringBuilder();
         var opusencErrorBuilder = new StringBuilder();
 
+        // Encode to a temp file so a failed run can't leave a corrupt .opus at the final path
+        var tempOutputPath = convParams.OutputPath + ".part";
+
         var ffmpegArgs = new[]
         {
             "-hide_banner",
@@ -43,7 +46,7 @@ public static class AudioConverter
             "--bitrate", convParams.Bitrate.ToString(),
             "--quiet",
             "-",
-            convParams.OutputPath
+            tempOutputPath
         };
 
         logger?.Report($"ffmpeg args: {string.Join(" ", ffmpegArgs)}");
@@ -101,6 +104,15 @@ public static class AudioConverter
 
             var success = ffmpegProcess.ExitCode == 0 && opusencProcess.ExitCode == 0;
 
+            if (success)
+            {
+                File.Move(tempOutputPath, convParams.OutputPath, overwrite: true);
+            }
+            else
+            {
+                TryDelete(tempOutputPath);
+            }
+
             return (
                 success,
                 ffmpegErrorBuilder.Length > 0 ? ffmpegErrorBuilder.ToString() : null,
@@ -111,7 +123,20 @@ public static class AudioConverter
         {
             TryKillProcess(ffmpegProcess);
             TryKillProcess(opusencProcess);
+            TryDelete(tempOutputPath);
             return (false, ex.Message, null);
+        }
+    }
+
+    private static void TryDelete(string path)
+    {
+        try
+        {
+            File.Delete(path);
+        }
+        catch
+        {
+            // Best effort; a stale .part file is harmless
         }
     }
 

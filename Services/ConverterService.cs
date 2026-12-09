@@ -5,11 +5,13 @@ namespace RecurOpus.Services;
 
 public static class ConverterService
 {
-	public static async Task Run(CommandConfig config)
+	/// <returns>The number of failures (0 = everything converted).</returns>
+	public static async Task<int> Run(CommandConfig config)
 	{
 		// Resolve binary paths: bundled copy first, fall back to PATH
-		var ffmpegPath = Path.Combine(AppContext.BaseDirectory, "ffmpeg.exe");
-		var opusencPath = Path.Combine(AppContext.BaseDirectory, "opusenc.exe");
+		var exeSuffix = OperatingSystem.IsWindows() ? ".exe" : "";
+		var ffmpegPath = Path.Combine(AppContext.BaseDirectory, "ffmpeg" + exeSuffix);
+		var opusencPath = Path.Combine(AppContext.BaseDirectory, "opusenc" + exeSuffix);
 		if (!File.Exists(ffmpegPath)) ffmpegPath = "ffmpeg";
 		if (!File.Exists(opusencPath)) opusencPath = "opusenc";
 
@@ -20,7 +22,13 @@ public static class ConverterService
 		if (!inputIsFile && !Directory.Exists(inputPath))
 		{
 			Log.Error("Input path does not exist: {inputPath}", inputPath);
-			return;
+			return 1;
+		}
+
+		if (config.MaxJobs < 1)
+		{
+			Log.Error("Max jobs must be at least 1, got {maxJobs}", config.MaxJobs);
+			return 1;
 		}
 
 		// For a single file, the input root is its parent directory so relative paths still work
@@ -44,14 +52,16 @@ public static class ConverterService
 		else
 		{
 			// Directory: derive the output dir from the input root's resolved name
-			var inputName = Path.GetFileName(inputRoot.TrimEnd('/', '\\'));
-			outputRoot = Path.GetFullPath($"./{inputName}");
+			outputRoot = Path.GetFullPath($"./{Path.GetFileName(inputRoot.TrimEnd('/', '\\'))}");
 		}
 
 		outputRoot = outputRoot.TrimEnd('/', '\\') + Path.DirectorySeparatorChar;
 
+		// Output equal to the input is a valid in-place conversion; only a nested output dir is skipped
+		var inPlace = string.Equals(outputRoot, inputRoot, StringComparison.OrdinalIgnoreCase);
+
 		// Create output directory if missing
-		if (!Directory.Exists(outputRoot))
+		if (!config.DryRun && !Directory.Exists(outputRoot))
 		{
 			Directory.CreateDirectory(outputRoot);
 		}
@@ -64,10 +74,24 @@ public static class ConverterService
 
 		var convQueue = new List<(string Source, string Dest)>();
 
-		if (inputIsFile)
-			QueueSingleFile(inputPath, outputRoot, config, toConvert, convQueue);
-		else
-			RecurseDirectory(inputRoot, outputRoot, inputRoot, config, toConvert, convQueue);
+		var failures = inputIsFile
+			? QueueSingleFile(inputPath, outputRoot, config, toConvert, convQueue)
+			: RecurseDirectory(inputRoot, outputRoot, inputRoot, config, toConvert, convQueue, inPlace);
+
+		// Flattening can map several inputs onto the same output; refuse instead of letting them race
+		var collisions = convQueue
+			.GroupBy(q => q.Dest, StringComparer.OrdinalIgnoreCase)
+			.Where(g => g.Count() > 1)
+			.ToList();
+
+		foreach (var collision in collisions)
+		{
+			Log.Error("Multiple inputs map to the same output: {dest} <- {sources}",
+				collision.Key, string.Join(", ", collision.Select(c => c.Source)));
+		}
+
+		if (collisions.Count > 0)
+			return failures + collisions.Count;
 
 		// Process the conversion queue with job limiting
 		if (convQueue.Count > 0)
@@ -125,14 +149,20 @@ public static class ConverterService
 
 							if (!success)
 							{
-								if (ffmpegErr != null) Log.Error("ffmpeg error: {error}", ffmpegErr);
-								if (opusencErr != null) Log.Error("opusenc error: {error}", opusencErr);
+								if (ffmpegErr != null) Log.Error("ffmpeg error: {error}", ffmpegErr.Trim());
+								if (opusencErr != null) Log.Error("opusenc error: {error}", opusencErr.Trim());
+								Interlocked.Increment(ref failures);
 							}
 							else
 							{
 								Log.Debug("OK: {relDest}", relDest);
 							}
 						}
+					}
+					catch (Exception ex)
+					{
+						Log.Error(ex, "Conversion failed: {source}", source);
+						Interlocked.Increment(ref failures);
 					}
 					finally
 					{
@@ -147,12 +177,14 @@ public static class ConverterService
 		}
 
 		Log.Information("Done.");
+		return failures;
 	}
 
 	/// <summary>
 	/// A single input file was given: queue it for conversion (no copying, no directory recursion).
 	/// </summary>
-	static void QueueSingleFile(string filePath, string outputRoot, CommandConfig config,
+	/// <returns>1 when the file cannot be converted, otherwise 0.</returns>
+	static int QueueSingleFile(string filePath, string outputRoot, CommandConfig config,
 		HashSet<string> toConvert, List<(string Source, string Dest)> convQueue)
 	{
 		var fileName = Path.GetFileName(filePath);
@@ -161,22 +193,23 @@ public static class ConverterService
 		if (config.CompiledFileRegex != null && !config.CompiledFileRegex.IsMatch(fileName))
 		{
 			Log.Warning("Input file does not match the filename regex: {fileName}", fileName);
-			return;
+			return 1;
 		}
 
-		if (config.CompiledFullRegex != null && !config.CompiledFullRegex.IsMatch(fileName))
+		if (config.CompiledFullRegex != null && !config.CompiledFullRegex.IsMatch(filePath))
 		{
 			Log.Warning("Input file does not match the full path regex: {filePath}", filePath);
-			return;
+			return 1;
 		}
 
 		if (!toConvert.Contains(ext))
 		{
 			Log.Warning("Input file is not a convertible audio type ({ext}). Add it with -e if intended.", ext);
-			return;
+			return 1;
 		}
 
 		convQueue.Add((filePath, Path.Combine(outputRoot, GetOutputFileName(filePath))));
+		return 0;
 	}
 
 	static string GetOutputFileName(string filePath) =>
@@ -185,28 +218,42 @@ public static class ConverterService
 	/// <summary>
 	/// Recursively scan the input directory, building a conversion queue and copying non-audio files.
 	/// </summary>
-	static void RecurseDirectory(string dirPath, string outputRoot, string inputRoot, CommandConfig config,
-		HashSet<string> toConvert, List<(string Source, string Dest)> convQueue)
+	/// <returns>The number of files that failed to copy.</returns>
+	static int RecurseDirectory(string dirPath, string outputRoot, string inputRoot, CommandConfig config,
+		HashSet<string> toConvert, List<(string Source, string Dest)> convQueue, bool inPlace)
 	{
-		if (dirPath.StartsWith(outputRoot, StringComparison.OrdinalIgnoreCase))
-			return;
+		if (!inPlace && dirPath.StartsWith(outputRoot, StringComparison.OrdinalIgnoreCase))
+			return 0;
 
-		if (config.CompiledDirRegex != null && !(config.CompiledDirRegex?.IsMatch(dirPath) ?? true))
+		if (config.CompiledDirRegex != null && !config.CompiledDirRegex.IsMatch(dirPath))
 		{
 			Log.Debug("[DIR SKIP] {dirPath}", dirPath);
-			return;
+			return 0;
 		}
+
+		var failures = 0;
 
 		try
 		{
 			foreach (var entry in Directory.EnumerateFileSystemEntries(dirPath))
 			{
-				var isDirectory = (File.GetAttributes(entry) & FileAttributes.Directory) == FileAttributes.Directory;
+				var attributes = File.GetAttributes(entry);
 
-				if (isDirectory)
-					RecurseDirectory(entry, outputRoot, inputRoot, config, toConvert, convQueue);
+				if ((attributes & FileAttributes.Directory) != 0)
+				{
+					// Following junctions/symlinks can loop forever
+					if ((attributes & FileAttributes.ReparsePoint) != 0)
+					{
+						Log.Debug("[SYMLINK SKIP] {entry}", entry);
+						continue;
+					}
+
+					failures += RecurseDirectory(entry, outputRoot, inputRoot, config, toConvert, convQueue, inPlace);
+				}
 				else
-					HandleFile(entry, outputRoot, inputRoot, config, toConvert, convQueue);
+				{
+					failures += HandleFile(entry, outputRoot, inputRoot, config, toConvert, convQueue);
+				}
 			}
 		}
 		catch (UnauthorizedAccessException)
@@ -215,29 +262,33 @@ public static class ConverterService
 		}
 		catch (Exception ex)
 		{
-			Log.Error(ex, $"Error thrown while traversing {dirPath}");
+			Log.Error(ex, "Error thrown while traversing {dirPath}", dirPath);
+			failures++;
 		}
+
+		return failures;
 	}
 
 	/// <summary>
 	/// Handle a single file: check filters, determine if it should be converted or copied.
 	/// </summary>
-	static void HandleFile(string filePath, string outputRoot, string inputRoot, CommandConfig config,
+	/// <returns>1 when the copy failed, otherwise 0.</returns>
+	static int HandleFile(string filePath, string outputRoot, string inputRoot, CommandConfig config,
 		HashSet<string> toConvert, List<(string Source, string Dest)> convQueue)
 	{
 		var fileName = Path.GetFileName(filePath);
 		var ext = Path.GetExtension(filePath).ToLowerInvariant();
 
-		if (config.CompiledFileRegex != null && !(config.CompiledFileRegex?.IsMatch(fileName) ?? true))
+		if (config.CompiledFileRegex != null && !config.CompiledFileRegex.IsMatch(fileName))
 		{
 			Log.Debug("[FILE SKIP] {fileName}", fileName);
-			return;
+			return 0;
 		}
 
-		if (config.CompiledFullRegex != null && !(config.CompiledFullRegex?.IsMatch(fileName) ?? true))
+		if (config.CompiledFullRegex != null && !config.CompiledFullRegex.IsMatch(filePath))
 		{
 			Log.Debug("[FULL SKIP] {filePath}", filePath);
-			return;
+			return 0;
 		}
 
 		// Determine destination path
@@ -254,28 +305,39 @@ public static class ConverterService
 			destPath = Path.Combine(outputRoot, relative);
 		}
 
-		var shouldConvert = toConvert.Contains(ext);
-
-		if (shouldConvert)
+		if (toConvert.Contains(ext))
 		{
 			var finalDest = Path.Combine(Path.GetDirectoryName(destPath)!, GetOutputFileName(filePath));
 			convQueue.Add((filePath, finalDest));
+			return 0;
 		}
-		else if (!config.NoCopy)
+
+		if (config.NoCopy)
+			return 0;
+
+		// Converting in place: non-audio files are already where they belong
+		if (string.Equals(destPath, filePath, StringComparison.OrdinalIgnoreCase))
+			return 0;
+
+		if (config.DryRun)
 		{
-			// Copy non-audio files
-			if (!config.DryRun)
-			{
-				var destDir = Path.GetDirectoryName(destPath)!;
-				if (!Directory.Exists(destDir))
-					Directory.CreateDirectory(destDir);
-				File.Copy(filePath, destPath, true);
-				Log.Debug("[COPY] {fileName}", Path.GetFileName(filePath));
-			}
-			else
-			{
-				Log.Information("[DRY RUN] Copy {fileName} -> {destPath}", Path.GetFileName(filePath), destPath);
-			}
+			Log.Information("[DRY RUN] Copy {fileName} -> {destPath}", fileName, destPath);
+			return 0;
+		}
+
+		try
+		{
+			var destDir = Path.GetDirectoryName(destPath)!;
+			if (!Directory.Exists(destDir))
+				Directory.CreateDirectory(destDir);
+			File.Copy(filePath, destPath, true);
+			Log.Debug("[COPY] {fileName}", fileName);
+			return 0;
+		}
+		catch (Exception ex)
+		{
+			Log.Error(ex, "Failed to copy {filePath}", filePath);
+			return 1;
 		}
 	}
 }

@@ -49,7 +49,7 @@ recuropus.exe -fr ".*EPISODE.*" -ip
 | `--indir`, `-i`                    | Input directory to scan, or a single audio file   | current directory  |
 | `--fullregex`, `-p`                | Full path regex filter (overrides file/dir regex) | _(none)_           |
 | `--fileregex`, `-fr`               | Filename regex filter                             | _(none)_           |
-| `--dirregex`, `-dr`                | Directory name regex filter                       | _(none)_           |
+| `--dirregex`, `-dr`                | Directory path regex filter                       | _(none)_           |
 | `--extensions`, `-e`               | Comma-separated audio extensions to convert       | `wav,mp3,flac,m4a` |
 | `--dryrun`, `-d`                   | Preview without executing                         | `false`            |
 | `--flatten`, `-f`                  | Output all files to root                          | `false`            |

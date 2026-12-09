@@ -39,12 +39,17 @@ public class CommandConfig
     public void CompileRegexes()
     {
         var options = (CaseInsensitive ? RegexOptions.IgnoreCase : RegexOptions.None) | RegexOptions.Compiled;
-        
+
+        // The full path regex overrides the file/dir filters entirely
+        if (!string.IsNullOrEmpty(FullRegex))
+        {
+            CompiledFullRegex = new Regex(FullRegex, options, TimeSpan.FromSeconds(1));
+            return;
+        }
+
         if (!string.IsNullOrEmpty(FileRegex))
             CompiledFileRegex = new Regex(FileRegex, options, TimeSpan.FromSeconds(1));
         if (!string.IsNullOrEmpty(DirRegex))
             CompiledDirRegex = new Regex(DirRegex, options, TimeSpan.FromSeconds(1));
-        if (!string.IsNullOrEmpty(FullRegex))
-            CompiledFullRegex = new Regex(FullRegex, options, TimeSpan.FromSeconds(1));
     }
 }

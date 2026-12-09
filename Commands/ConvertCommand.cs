@@ -38,7 +38,7 @@ public static class ConvertCommand
 
 		var fullRegexOption = new Option<string?>("--fullregex", "-p")
 		{
-			Description = "Full path regex pattern to filter files/directories. Overrides --fileregex and --dirregex if set."
+			Description = "Regex pattern matched against the full file path. Overrides --fileregex and --dirregex if set."
 		};
 
 		var fileRegexOption = new Option<string?>("--fileregex", "-fr")
@@ -48,7 +48,7 @@ public static class ConvertCommand
 
 		var dirRegexOption = new Option<string?>("--dirregex", "-dr")
 		{
-			Description = "Regex pattern to filter directory names."
+			Description = "Regex pattern matched against the full directory path."
 		};
 
 		var extensionsOption = new Option<string>("--extensions", "-e")
@@ -141,8 +141,7 @@ public static class ConvertCommand
 				return 1;
 			}
 
-			await ConverterService.Run(config);
-			return 0;
+			return await ConverterService.Run(config);
 		});
 
 		return rootCommand;
