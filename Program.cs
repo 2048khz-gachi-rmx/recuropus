@@ -1,20 +1,11 @@
 using RecurOpus.Commands;
-using Serilog;
-using Serilog.Core;
 
 namespace RecurOpus;
 
 public static class Program
 {
-    public static LoggingLevelSwitch LevelSwitch { get; } = new();
-
     public static async Task<int> Main(string[] args)
     {
-        Log.Logger = new LoggerConfiguration()
-            .MinimumLevel.ControlledBy(LevelSwitch)
-            .WriteTo.Console()
-            .CreateLogger();
-
         try
         {
             var command = ConvertCommand.BuildCommand();
@@ -22,12 +13,8 @@ public static class Program
         }
         catch (Exception ex)
         {
-            Log.Fatal(ex, "Unhandled error");
+            Log.Fatal($"Unhandled error\n{ex}");
             return 1;
-        }
-        finally
-        {
-            Log.CloseAndFlush();
         }
     }
 }

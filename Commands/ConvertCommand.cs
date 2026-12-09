@@ -1,8 +1,6 @@
 using System.CommandLine;
 using RecurOpus.Models;
 using RecurOpus.Services;
-using Serilog;
-using Serilog.Events;
 
 namespace RecurOpus.Commands;
 
@@ -128,11 +126,9 @@ public static class ConvertCommand
 			var verbose = parseResult.GetValue(verboseOption);
 			var quiet = parseResult.GetValue(quietOption);
 
-			Program.LevelSwitch.MinimumLevel = verbose
-				? LogEventLevel.Debug
-				: quiet
-					? LogEventLevel.Warning
-					: LogEventLevel.Information;
+			Log.MinimumLevel = verbose ? LogLevel.Debug
+				: quiet ? LogLevel.Warn
+				: LogLevel.Info;
 
 			var config = new CommandConfig
 			{
@@ -156,7 +152,7 @@ public static class ConvertCommand
 			}
 			catch (ArgumentException ex)
 			{
-				Log.Error(ex, "Invalid regex pattern");
+				Log.Error($"Invalid regex pattern\n{ex}");
 				return 1;
 			}
 

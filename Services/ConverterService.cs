@@ -1,5 +1,4 @@
 using RecurOpus.Models;
-using Serilog;
 
 namespace RecurOpus.Services;
 
@@ -10,7 +9,7 @@ public static class ConverterService
 	{
 		if (config.MaxJobs < 1)
 		{
-			Log.Error("Max jobs must be at least 1, got {maxJobs}", config.MaxJobs);
+			Log.Error($"Max jobs must be at least 1, got {config.MaxJobs}");
 			return 1;
 		}
 
@@ -23,9 +22,9 @@ public static class ConverterService
 		if (!config.DryRun)
 			Directory.CreateDirectory(ctx.OutputRoot);
 
-		Log.Information("Converting from {input}", ctx.InputIsFile ? ctx.InputPath : ctx.InputRoot);
-		Log.Information("Converting to {bitrate}kbps ({maxJobs} simultaneous jobs)", config.Bitrate, config.MaxJobs);
-		Log.Information("Output will be placed in {outputRoot}", ctx.OutputRoot);
+		Log.Info($"Converting from {(ctx.InputIsFile ? ctx.InputPath : ctx.InputRoot)}");
+		Log.Info($"Converting to {config.Bitrate}kbps ({config.MaxJobs} simultaneous jobs)");
+		Log.Info($"Output will be placed in {ctx.OutputRoot}");
 
 		// Phase 1: walk. Nothing is written here, so the tree being scanned doesn't change under us.
 		var walk = ctx.InputIsFile ? QueueSingleFile(ctx) : RecurseDirectory(ctx.InputRoot, ctx);
@@ -39,8 +38,7 @@ public static class ConverterService
 
 		foreach (var collision in collisions)
 		{
-			Log.Error("Multiple inputs map to the same output: {dest} <- {sources}",
-				collision.Key, string.Join(", ", collision.Select(job => job.Source)));
+			Log.Error($"Multiple inputs map to the same output: {collision.Key} <- {string.Join(", ", collision.Select(job => job.Source))}");
 		}
 
 		if (collisions.Count > 0)
@@ -49,7 +47,7 @@ public static class ConverterService
 		// Phase 2: copy non-audio files, and only once those are done...
 		if (walk.Copies.Count > 0)
 		{
-			Log.Information("Copying {count} file(s)...", walk.Copies.Count);
+			Log.Info($"Copying {walk.Copies.Count} file(s)...");
 			failures += await RunConcurrent(walk.Copies, config.MaxJobs, CopyFile);
 		}
 
@@ -57,13 +55,13 @@ public static class ConverterService
 		if (walk.Conversions.Count > 0)
 		{
 			var started = 0;
-			Log.Information("Converting {count} file(s)...", walk.Conversions.Count);
+			Log.Info($"Converting {walk.Conversions.Count} file(s)...");
 
 			failures += await RunConcurrent(walk.Conversions, config.MaxJobs,
 				job => ConvertFile(job, Interlocked.Increment(ref started), walk.Conversions.Count));
 		}
 
-		Log.Information("Done.");
+		Log.Info("Done.");
 		return failures;
 
 		async Task<bool> ConvertFile((string Source, string Dest) job, int index, int total)
@@ -73,11 +71,11 @@ public static class ConverterService
 
 			if (config.DryRun)
 			{
-				Log.Information("[DRY RUN] Encoding {relSource} -> {relDest}", relSource, relDest);
+				Log.Info($"[DRY RUN] Encoding {relSource} -> {relDest}");
 				return true;
 			}
 
-			Log.Information("{idx}/{total}: {relSource}", index, total, relSource);
+			Log.Info($"{index}/{total}: {relSource}");
 
 			Directory.CreateDirectory(Path.GetDirectoryName(job.Dest)!);
 
@@ -88,11 +86,11 @@ public static class ConverterService
 
 			if (success)
 			{
-				Log.Debug("OK: {relDest}", relDest);
+				Log.Debug($"OK: {relDest}");
 				return true;
 			}
 
-			Log.Error("Conversion failed: {relSource}: {error}", relSource, error ?? "unknown error");
+			Log.Error($"Conversion failed: {relSource}: {error ?? "unknown error"}");
 			return false;
 		}
 
@@ -102,13 +100,13 @@ public static class ConverterService
 
 			if (config.DryRun)
 			{
-				Log.Information("[DRY RUN] Copy {relSource} -> {dest}", relSource, job.Dest);
+				Log.Info($"[DRY RUN] Copy {relSource} -> {job.Dest}");
 				return Task.FromResult(true);
 			}
 
 			Directory.CreateDirectory(Path.GetDirectoryName(job.Dest)!);
 			File.Copy(job.Source, job.Dest, true);
-			Log.Debug("[COPY] {relSource}", relSource);
+			Log.Debug($"[COPY] {relSource}");
 			return Task.FromResult(true);
 		}
 	}
@@ -124,7 +122,7 @@ public static class ConverterService
 
 		if (!inputIsFile && !Directory.Exists(inputPath))
 		{
-			Log.Error("Input path does not exist: {inputPath}", inputPath);
+			Log.Error($"Input path does not exist: {inputPath}");
 			return null;
 		}
 
@@ -166,11 +164,11 @@ public static class ConverterService
 		var ext = Path.GetExtension(ctx.InputPath);
 
 		if (ctx.Config.CompiledFileRegex?.IsMatch(fileName) == false)
-			Log.Warning("Input file does not match the filename regex: {fileName}", fileName);
+			Log.Warn($"Input file does not match the filename regex: {fileName}");
 		else if (ctx.Config.CompiledFullRegex?.IsMatch(ctx.InputPath) == false)
-			Log.Warning("Input file does not match the full path regex: {inputPath}", ctx.InputPath);
+			Log.Warn($"Input file does not match the full path regex: {ctx.InputPath}");
 		else if (!ctx.ToConvert.Contains(ext))
-			Log.Warning("Input file is not a convertible audio type ({ext}). Add it with -e if intended.", ext);
+			Log.Warn($"Input file is not a convertible audio type ({ext}). Add it with -e if intended.");
 		else
 		{
 			walk.Conversions.Add((ctx.InputPath,
@@ -213,7 +211,7 @@ public static class ConverterService
 
 		if (ctx.Config.CompiledDirRegex?.IsMatch(dirPath) == false)
 		{
-			Log.Debug("[DIR SKIP] {dirPath}", dirPath);
+			Log.Debug($"[DIR SKIP] {dirPath}");
 			return walk;
 		}
 
@@ -232,7 +230,7 @@ public static class ConverterService
 				// Following junctions/symlinks can loop forever
 				if ((attributes & FileAttributes.ReparsePoint) != 0)
 				{
-					Log.Debug("[SYMLINK SKIP] {entry}", entry);
+					Log.Debug($"[SYMLINK SKIP] {entry}");
 					continue;
 				}
 
@@ -245,7 +243,7 @@ public static class ConverterService
 		}
 		catch (Exception ex)
 		{
-			Log.Error(ex, "Error thrown while traversing {dirPath}", dirPath);
+			Log.Error($"Error thrown while traversing {dirPath}\n{ex}");
 			walk.Failures++;
 		}
 
@@ -260,13 +258,13 @@ public static class ConverterService
 
 		if (ctx.Config.CompiledFileRegex?.IsMatch(fileName) == false)
 		{
-			Log.Debug("[FILE SKIP] {fileName}", fileName);
+			Log.Debug($"[FILE SKIP] {fileName}");
 			return;
 		}
 
 		if (ctx.Config.CompiledFullRegex?.IsMatch(filePath) == false)
 		{
-			Log.Debug("[FULL SKIP] {filePath}", filePath);
+			Log.Debug($"[FULL SKIP] {filePath}");
 			return;
 		}
 
@@ -306,7 +304,7 @@ public static class ConverterService
 				}
 				catch (Exception ex)
 				{
-					Log.Error(ex, "Job failed: {item}", item);
+					Log.Error($"Job failed: {item}\n{ex}");
 					Interlocked.Increment(ref failures);
 				}
 			});
