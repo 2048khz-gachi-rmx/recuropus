@@ -8,174 +8,178 @@ public static class ConverterService
 	/// <returns>The number of failures (0 = everything converted).</returns>
 	public static async Task<int> Run(CommandConfig config)
 	{
-		// Resolve binary paths: bundled copy first, fall back to PATH
-		var exeSuffix = OperatingSystem.IsWindows() ? ".exe" : "";
-		var ffmpegPath = Path.Combine(AppContext.BaseDirectory, "ffmpeg" + exeSuffix);
-		var opusencPath = Path.Combine(AppContext.BaseDirectory, "opusenc" + exeSuffix);
-		if (!File.Exists(ffmpegPath)) ffmpegPath = "ffmpeg";
-		if (!File.Exists(opusencPath)) opusencPath = "opusenc";
-
-		// The input may be a directory (recursive scan) or a single file
-		var inputPath = Path.GetFullPath(config.InputDir);
-		var inputIsFile = File.Exists(inputPath);
-
-		if (!inputIsFile && !Directory.Exists(inputPath))
-		{
-			Log.Error("Input path does not exist: {inputPath}", inputPath);
-			return 1;
-		}
-
 		if (config.MaxJobs < 1)
 		{
 			Log.Error("Max jobs must be at least 1, got {maxJobs}", config.MaxJobs);
 			return 1;
 		}
 
-		// For a single file, the input root is its parent directory so relative paths still work
-		var inputRoot = inputIsFile
-			? (Path.GetDirectoryName(inputPath) ?? Path.GetPathRoot(inputPath) ?? ".")
-				.TrimEnd('/', '\\') + Path.DirectorySeparatorChar
-			: inputPath.TrimEnd('/', '\\') + Path.DirectorySeparatorChar;
+		if (GetWalkContext(config) is not { } ctx)
+			return 1;
 
-		string outputRoot;
-		if (!string.IsNullOrEmpty(config.OutputDir))
-		{
-			outputRoot = Path.IsPathRooted(config.OutputDir)
-				? config.OutputDir
-				: Path.GetFullPath(config.OutputDir);
-		}
-		else if (inputIsFile)
-		{
-			// Single file: drop the .opus into the current directory
-			outputRoot = Path.GetFullPath(".");
-		}
-		else
-		{
-			// Directory: derive the output dir from the input root's resolved name
-			outputRoot = Path.GetFullPath($"./{Path.GetFileName(inputRoot.TrimEnd('/', '\\'))}");
-		}
+		var ffmpegPath = ResolveTool("ffmpeg");
+		var opusencPath = ResolveTool("opusenc");
 
-		outputRoot = outputRoot.TrimEnd('/', '\\') + Path.DirectorySeparatorChar;
-
-		// Output equal to the input is a valid in-place conversion; only a nested output dir is skipped
-		var inPlace = string.Equals(outputRoot, inputRoot, StringComparison.OrdinalIgnoreCase);
-
-		// Create output directory if missing
 		if (!config.DryRun)
-		{
-			Directory.CreateDirectory(outputRoot);
-		}
+			Directory.CreateDirectory(ctx.OutputRoot);
 
-		Log.Information("Converting from {inputRoot}", inputIsFile ? inputPath : inputRoot);
+		Log.Information("Converting from {input}", ctx.InputIsFile ? ctx.InputPath : ctx.InputRoot);
 		Log.Information("Converting to {bitrate}kbps ({maxJobs} simultaneous jobs)", config.Bitrate, config.MaxJobs);
-		Log.Information("Output will be placed in {outputRoot}", outputRoot);
+		Log.Information("Output will be placed in {outputRoot}", ctx.OutputRoot);
 
-		var toConvert = config.GetExtensions();
-
-		var convQueue = new List<(string Source, string Dest)>();
-
-		var failures = inputIsFile
-			? QueueSingleFile(inputPath, outputRoot, config, toConvert, convQueue)
-			: RecurseDirectory(inputRoot, outputRoot, inputRoot, config, toConvert, convQueue, inPlace);
+		// Phase 1: walk. Nothing is written here, so the tree being scanned doesn't change under us.
+		var walk = ctx.InputIsFile ? QueueSingleFile(ctx) : RecurseDirectory(ctx.InputRoot, ctx);
+		var failures = walk.Failures;
 
 		// Flattening can map several inputs onto the same output; refuse instead of letting them race
-		var collisions = convQueue
-			.GroupBy(q => q.Dest, StringComparer.OrdinalIgnoreCase)
-			.Where(g => g.Count() > 1)
+		var collisions = walk.Conversions
+			.GroupBy(job => job.Dest, StringComparer.OrdinalIgnoreCase)
+			.Where(group => group.Count() > 1)
 			.ToList();
 
 		foreach (var collision in collisions)
 		{
 			Log.Error("Multiple inputs map to the same output: {dest} <- {sources}",
-				collision.Key, string.Join(", ", collision.Select(c => c.Source)));
+				collision.Key, string.Join(", ", collision.Select(job => job.Source)));
 		}
 
 		if (collisions.Count > 0)
 			return failures + collisions.Count;
 
-		// Process the conversion queue with job limiting
-		if (convQueue.Count > 0)
+		// Phase 2: copy non-audio files, and only once those are done...
+		if (walk.Copies.Count > 0)
 		{
-			Log.Information("Converting {count} file(s)...", convQueue.Count);
+			Log.Information("Copying {count} file(s)...", walk.Copies.Count);
+			failures += await RunConcurrent(walk.Copies, config.MaxJobs, CopyFile);
+		}
 
-			await Parallel.ForEachAsync(
-				convQueue.Select((job, idx) => (job.Source, job.Dest, Index: idx)),
-				new ParallelOptions { MaxDegreeOfParallelism = config.MaxJobs },
-				async (job, _) =>
-				{
-					try
-					{
-						var relSource = Path.GetRelativePath(inputRoot, job.Source);
-						var relDest = Path.GetRelativePath(outputRoot, job.Dest);
+		// Phase 3: ...start encoding, so a half-copied library never gets converted
+		if (walk.Conversions.Count > 0)
+		{
+			var started = 0;
+			Log.Information("Converting {count} file(s)...", walk.Conversions.Count);
 
-						if (config.DryRun)
-						{
-							Log.Information("[DRY RUN] Encoding {relSource} -> {relDest}", relSource, relDest);
-							return;
-						}
-
-						Log.Information("{idx}/{total}: {relSource}", job.Index + 1, convQueue.Count, relSource);
-
-						// Ensure destination directory exists
-						Directory.CreateDirectory(Path.GetDirectoryName(job.Dest)!);
-
-						var convParams = new ConversionParams(
-							ffmpegPath, opusencPath, job.Source, job.Dest, config.Bitrate);
-
-						var (success, error) = await AudioConverter.Convert(convParams, Log.Debug);
-
-						if (success)
-						{
-							Log.Debug("OK: {relDest}", relDest);
-						}
-						else
-						{
-							Log.Error("Conversion failed: {relSource}: {error}", relSource, error ?? "unknown error");
-							Interlocked.Increment(ref failures);
-						}
-					}
-					catch (Exception ex)
-					{
-						Log.Error(ex, "Conversion failed: {source}", job.Source);
-						Interlocked.Increment(ref failures);
-					}
-				});
+			failures += await RunConcurrent(walk.Conversions, config.MaxJobs,
+				job => ConvertFile(job, Interlocked.Increment(ref started), walk.Conversions.Count));
 		}
 
 		Log.Information("Done.");
 		return failures;
+
+		async Task<bool> ConvertFile((string Source, string Dest) job, int index, int total)
+		{
+			var relSource = Path.GetRelativePath(ctx.InputRoot, job.Source);
+			var relDest = Path.GetRelativePath(ctx.OutputRoot, job.Dest);
+
+			if (config.DryRun)
+			{
+				Log.Information("[DRY RUN] Encoding {relSource} -> {relDest}", relSource, relDest);
+				return true;
+			}
+
+			Log.Information("{idx}/{total}: {relSource}", index, total, relSource);
+
+			Directory.CreateDirectory(Path.GetDirectoryName(job.Dest)!);
+
+			var convParams = new ConversionParams(
+				ffmpegPath, opusencPath, job.Source, job.Dest, config.Bitrate);
+
+			var (success, error) = await AudioConverter.Convert(convParams, Log.Debug);
+
+			if (success)
+			{
+				Log.Debug("OK: {relDest}", relDest);
+				return true;
+			}
+
+			Log.Error("Conversion failed: {relSource}: {error}", relSource, error ?? "unknown error");
+			return false;
+		}
+
+		Task<bool> CopyFile((string Source, string Dest) job)
+		{
+			var relSource = Path.GetRelativePath(ctx.InputRoot, job.Source);
+
+			if (config.DryRun)
+			{
+				Log.Information("[DRY RUN] Copy {relSource} -> {dest}", relSource, job.Dest);
+				return Task.FromResult(true);
+			}
+
+			Directory.CreateDirectory(Path.GetDirectoryName(job.Dest)!);
+			File.Copy(job.Source, job.Dest, true);
+			Log.Debug("[COPY] {relSource}", relSource);
+			return Task.FromResult(true);
+		}
+	}
+
+	/// <summary>
+	/// Works out what to read, where to write, and how (<paramref name="config"/> already has its regexes compiled).
+	/// </summary>
+	/// <returns>The walk context, or null when the input path doesn't exist.</returns>
+	static WalkContext? GetWalkContext(CommandConfig config)
+	{
+		var inputPath = Path.GetFullPath(config.InputDir);
+		var inputIsFile = File.Exists(inputPath);
+
+		if (!inputIsFile && !Directory.Exists(inputPath))
+		{
+			Log.Error("Input path does not exist: {inputPath}", inputPath);
+			return null;
+		}
+
+		// For a single file the input root is its parent directory, so relative paths still work
+		var inputRoot = inputIsFile
+			? (Path.GetDirectoryName(inputPath) ?? Path.GetPathRoot(inputPath) ?? ".")
+				.TrimEnd('/', '\\') + Path.DirectorySeparatorChar
+			: inputPath.TrimEnd('/', '\\') + Path.DirectorySeparatorChar;
+
+		var outputRoot = !string.IsNullOrEmpty(config.OutputDir)
+			? Path.IsPathRooted(config.OutputDir) ? config.OutputDir : Path.GetFullPath(config.OutputDir)
+			: inputIsFile
+				// Single file: drop the .opus into the current directory
+				? Path.GetFullPath(".")
+				// Directory: derive the output dir from the input root's resolved name
+				: Path.GetFullPath($"./{Path.GetFileName(inputRoot.TrimEnd('/', '\\'))}");
+
+		outputRoot = outputRoot.TrimEnd('/', '\\') + Path.DirectorySeparatorChar;
+
+		// Output equal to the input is a valid in-place conversion; a nested output dir gets skipped by the walk
+		return new WalkContext(inputPath, inputRoot, outputRoot, inputIsFile,
+			IsSamePath(inputRoot, outputRoot), config, config.GetExtensions());
+	}
+
+	/// <summary>Prefers a copy next to the executable, then falls back to PATH.</summary>
+	static string ResolveTool(string name)
+	{
+		var bundled = Path.Combine(AppContext.BaseDirectory, OperatingSystem.IsWindows() ? name + ".exe" : name);
+		return File.Exists(bundled) ? bundled : name;
 	}
 
 	/// <summary>
 	/// A single input file was given: queue it for conversion (no copying, no directory recursion).
 	/// </summary>
-	/// <returns>1 when the file cannot be converted, otherwise 0.</returns>
-	static int QueueSingleFile(string filePath, string outputRoot, CommandConfig config,
-		HashSet<string> toConvert, List<(string Source, string Dest)> convQueue)
+	static Walk QueueSingleFile(WalkContext ctx)
 	{
-		var fileName = Path.GetFileName(filePath);
-		var ext = Path.GetExtension(filePath);
+		var walk = new Walk();
+		var fileName = Path.GetFileName(ctx.InputPath);
+		var ext = Path.GetExtension(ctx.InputPath);
 
-		if (config.CompiledFileRegex != null && !config.CompiledFileRegex.IsMatch(fileName))
-		{
+		if (ctx.Config.CompiledFileRegex?.IsMatch(fileName) == false)
 			Log.Warning("Input file does not match the filename regex: {fileName}", fileName);
-			return 1;
-		}
-
-		if (config.CompiledFullRegex != null && !config.CompiledFullRegex.IsMatch(filePath))
-		{
-			Log.Warning("Input file does not match the full path regex: {filePath}", filePath);
-			return 1;
-		}
-
-		if (!toConvert.Contains(ext))
-		{
+		else if (ctx.Config.CompiledFullRegex?.IsMatch(ctx.InputPath) == false)
+			Log.Warning("Input file does not match the full path regex: {inputPath}", ctx.InputPath);
+		else if (!ctx.ToConvert.Contains(ext))
 			Log.Warning("Input file is not a convertible audio type ({ext}). Add it with -e if intended.", ext);
-			return 1;
+		else
+		{
+			walk.Conversions.Add((ctx.InputPath,
+				Path.Combine(ctx.OutputRoot, GetOutputFileName(ctx.InputPath))));
+			return walk;
 		}
 
-		convQueue.Add((filePath, Path.Combine(outputRoot, GetOutputFileName(filePath))));
-		return 0;
+		walk.Failures++;
+		return walk;
 	}
 
 	static string GetOutputFileName(string filePath)
@@ -187,22 +191,31 @@ public static class ConverterService
 	}
 
 	/// <summary>
-	/// Recursively scan the input directory, building a conversion queue and copying non-audio files.
+	/// Whether both paths point at the same directory, ignoring a trailing separator and, on Windows, casing.
+	/// Equality is used instead of a prefix check: the only directory that must not be walked is the output root
+	/// itself, and everything inside it is unreachable once it is skipped.
 	/// </summary>
-	/// <returns>The number of files that failed to copy.</returns>
-	static int RecurseDirectory(string dirPath, string outputRoot, string inputRoot, CommandConfig config,
-		HashSet<string> toConvert, List<(string Source, string Dest)> convQueue, bool inPlace)
-	{
-		if (!inPlace && dirPath.StartsWith(outputRoot, StringComparison.OrdinalIgnoreCase))
-			return 0;
+	static bool IsSamePath(string first, string second) =>
+		string.Equals(
+			Path.TrimEndingDirectorySeparator(first),
+			Path.TrimEndingDirectorySeparator(second),
+			OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
-		if (config.CompiledDirRegex != null && !config.CompiledDirRegex.IsMatch(dirPath))
+	/// <summary>
+	/// Recursively scan a directory, collecting every file the walk decides on. Writes nothing.
+	/// </summary>
+	static Walk RecurseDirectory(string dirPath, WalkContext ctx)
+	{
+		var walk = new Walk();
+
+		if (!ctx.InPlace && IsSamePath(dirPath, ctx.OutputRoot))
+			return walk;
+
+		if (ctx.Config.CompiledDirRegex?.IsMatch(dirPath) == false)
 		{
 			Log.Debug("[DIR SKIP] {dirPath}", dirPath);
-			return 0;
+			return walk;
 		}
-
-		var failures = 0;
 
 		try
 		{
@@ -210,21 +223,20 @@ public static class ConverterService
 			{
 				var attributes = File.GetAttributes(entry);
 
-				if ((attributes & FileAttributes.Directory) != 0)
+				if ((attributes & FileAttributes.Directory) == 0)
 				{
-					// Following junctions/symlinks can loop forever
-					if ((attributes & FileAttributes.ReparsePoint) != 0)
-					{
-						Log.Debug("[SYMLINK SKIP] {entry}", entry);
-						continue;
-					}
+					HandleFile(entry, ctx, walk);
+					continue;
+				}
 
-					failures += RecurseDirectory(entry, outputRoot, inputRoot, config, toConvert, convQueue, inPlace);
-				}
-				else
+				// Following junctions/symlinks can loop forever
+				if ((attributes & FileAttributes.ReparsePoint) != 0)
 				{
-					failures += HandleFile(entry, outputRoot, inputRoot, config, toConvert, convQueue);
+					Log.Debug("[SYMLINK SKIP] {entry}", entry);
+					continue;
 				}
+
+				walk.Add(RecurseDirectory(entry, ctx));
 			}
 		}
 		catch (UnauthorizedAccessException)
@@ -234,76 +246,96 @@ public static class ConverterService
 		catch (Exception ex)
 		{
 			Log.Error(ex, "Error thrown while traversing {dirPath}", dirPath);
-			failures++;
+			walk.Failures++;
 		}
 
-		return failures;
+		return walk;
 	}
 
-	/// <summary>
-	/// Handle a single file: check filters, determine if it should be converted or copied.
-	/// </summary>
-	/// <returns>1 when the copy failed, otherwise 0.</returns>
-	static int HandleFile(string filePath, string outputRoot, string inputRoot, CommandConfig config,
-		HashSet<string> toConvert, List<(string Source, string Dest)> convQueue)
+	/// <summary>Check a single file's filters and add it to the walk as a conversion or a copy.</summary>
+	static void HandleFile(string filePath, WalkContext ctx, Walk walk)
 	{
 		var fileName = Path.GetFileName(filePath);
 		var ext = Path.GetExtension(filePath);
 
-		if (config.CompiledFileRegex != null && !config.CompiledFileRegex.IsMatch(fileName))
+		if (ctx.Config.CompiledFileRegex?.IsMatch(fileName) == false)
 		{
 			Log.Debug("[FILE SKIP] {fileName}", fileName);
-			return 0;
+			return;
 		}
 
-		if (config.CompiledFullRegex != null && !config.CompiledFullRegex.IsMatch(filePath))
+		if (ctx.Config.CompiledFullRegex?.IsMatch(filePath) == false)
 		{
 			Log.Debug("[FULL SKIP] {filePath}", filePath);
-			return 0;
+			return;
 		}
 
-		// Determine destination path
-		string destPath;
-		if (config.Flatten)
-		{
-			destPath = Path.Combine(outputRoot, fileName);
-		}
-		else
-		{
-			destPath = Path.Combine(outputRoot, Path.GetRelativePath(inputRoot, filePath));
-		}
+		var destPath = ctx.Config.Flatten
+			? Path.Combine(ctx.OutputRoot, fileName)
+			: Path.Combine(ctx.OutputRoot, Path.GetRelativePath(ctx.InputRoot, filePath));
 
-		if (toConvert.Contains(ext))
+		if (ctx.ToConvert.Contains(ext))
 		{
-			var finalDest = Path.Combine(Path.GetDirectoryName(destPath)!, GetOutputFileName(filePath));
-			convQueue.Add((filePath, finalDest));
-			return 0;
+			walk.Conversions.Add((filePath, Path.Combine(Path.GetDirectoryName(destPath)!, GetOutputFileName(filePath))));
+			return;
 		}
-
-		if (config.NoCopy)
-			return 0;
 
 		// Converting in place: non-audio files are already where they belong
-		if (string.Equals(destPath, filePath, StringComparison.OrdinalIgnoreCase))
-			return 0;
+		if (ctx.Config.NoCopy || IsSamePath(destPath, filePath))
+			return;
 
-		if (config.DryRun)
-		{
-			Log.Information("[DRY RUN] Copy {fileName} -> {destPath}", fileName, destPath);
-			return 0;
-		}
+		walk.Copies.Add((filePath, destPath));
+	}
 
-		try
+	/// <summary>
+	/// Runs <paramref name="job"/> over <paramref name="items"/> with bounded concurrency, logging anything that
+	/// throws. A job reports failure by returning false.
+	/// </summary>
+	/// <returns>The number of failures.</returns>
+	static async Task<int> RunConcurrent<T>(IEnumerable<T> items, int maxDegreeOfParallelism, Func<T, Task<bool>> job)
+	{
+		var failures = 0;
+
+		await Parallel.ForEachAsync(items, new ParallelOptions { MaxDegreeOfParallelism = maxDegreeOfParallelism },
+			async (item, _) =>
+			{
+				try
+				{
+					if (!await job(item))
+						Interlocked.Increment(ref failures);
+				}
+				catch (Exception ex)
+				{
+					Log.Error(ex, "Job failed: {item}", item);
+					Interlocked.Increment(ref failures);
+				}
+			});
+
+		return failures;
+	}
+
+	/// <summary>What the walk found. Every directory merges its children's results into its own.</summary>
+	sealed class Walk
+	{
+		public List<(string Source, string Dest)> Conversions { get; } = [];
+		public List<(string Source, string Dest)> Copies { get; } = [];
+		public int Failures { get; set; }
+
+		public void Add(Walk child)
 		{
-			Directory.CreateDirectory(Path.GetDirectoryName(destPath)!);
-			File.Copy(filePath, destPath, true);
-			Log.Debug("[COPY] {fileName}", fileName);
-			return 0;
-		}
-		catch (Exception ex)
-		{
-			Log.Error(ex, "Failed to copy {filePath}", filePath);
-			return 1;
+			Conversions.AddRange(child.Conversions);
+			Copies.AddRange(child.Copies);
+			Failures += child.Failures;
 		}
 	}
+
+	/// <summary>Everything the walk needs, so it doesn't have to be threaded through every call.</summary>
+	readonly record struct WalkContext(
+		string InputPath,
+		string InputRoot,
+		string OutputRoot,
+		bool InputIsFile,
+		bool InPlace,
+		CommandConfig Config,
+		HashSet<string> ToConvert);
 }
