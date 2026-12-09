@@ -1,26 +1,23 @@
 using System.Diagnostics;
-using System.Text;
 using RecurOpus.Models;
 
 namespace RecurOpus.Services;
 
 public static class AudioConverter
 {
+    const int AlbumArtSize = 640; // TODO: this should be a config
+
     /// <summary>
     /// Spawns ffmpeg for decoding, pipes its stdout to opusenc, and waits for completion.
     /// </summary>
-    /// <returns>Information about the operation's status. If successful, there will be an opus file at outputPath</returns>
-    public static async Task<(bool Success, string? FfmpegError, string? OpusencError)> Convert(
-        ConversionParams convParams, IProgress<string>? logger = null)
+    /// <returns>Success, plus the stderr of whichever stage complained. On success there is an opus file at OutputPath.</returns>
+    public static async Task<(bool Success, string? Error)> Convert(ConversionParams convParams, Action<string>? logger = null)
     {
-        var ffmpegErrorBuilder = new StringBuilder();
-        var opusencErrorBuilder = new StringBuilder();
-
         // Encode to a temp file so a failed run can't leave a corrupt .opus at the final path
         var tempOutputPath = convParams.OutputPath + ".part";
 
-        var ffmpegArgs = new[]
-        {
+        string[] ffmpegArgs =
+        [
             "-hide_banner",
             "-loglevel", "error",
             "-i", convParams.InputPath,
@@ -32,103 +29,102 @@ public static class AudioConverter
             "-metadata", "encoder=",
             "-fps_mode", "passthrough",
             "-c:v", "mjpeg",
-            "-vf", $"scale=-1:'min(iw,{convParams.AlbumArtSize})'",
+            "-vf", $"scale=-1:'min(iw,{AlbumArtSize})'",
             "-f", "flac",
             "-n",
             "pipe:1"
-        };
+        ];
 
         // Build opusenc args: read FLAC from stdin -> encode to opus
-        var opusencArgs = new[]
-        {
+        string[] opusencArgs =
+        [
             "--music",
             "--framesize", "20",
             "--bitrate", convParams.Bitrate.ToString(),
             "--quiet",
             "-",
             tempOutputPath
-        };
+        ];
 
-        logger?.Report($"ffmpeg args: {string.Join(" ", ffmpegArgs)}");
-        logger?.Report($"opusenc args: {string.Join(" ", opusencArgs)}");
+        logger?.Invoke($"ffmpeg args: {string.Join(" ", ffmpegArgs)}");
+        logger?.Invoke($"opusenc args: {string.Join(" ", opusencArgs)}");
 
-        var ffmpegStartInfo = new ProcessStartInfo
-        {
-            FileName = convParams.FfmpegPath,
-            UseShellExecute = false,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true
-        };
-        
-        foreach (var arg in ffmpegArgs)
-            ffmpegStartInfo.ArgumentList.Add(arg);
-        
-        using var ffmpegProcess = new Process { StartInfo = ffmpegStartInfo };
-        
-        var opusencStartInfo = new ProcessStartInfo
-        {
-            FileName = convParams.OpusencPath,
-            UseShellExecute = false,
-            RedirectStandardInput = true,
-            RedirectStandardError = true,
-            CreateNoWindow = true
-        };
-        
-        foreach (var arg in opusencArgs)
-            opusencStartInfo.ArgumentList.Add(arg);
-        
-        using var opusencProcess = new Process { StartInfo = opusencStartInfo };
+        using var ffmpegProcess = new Process { StartInfo = CreateStartInfo(convParams.FfmpegPath, ffmpegArgs, pipeStdin: false) };
+        using var opusencProcess = new Process { StartInfo = CreateStartInfo(convParams.OpusencPath, opusencArgs, pipeStdin: true) };
 
         try
         {
             ffmpegProcess.Start();
             opusencProcess.Start();
 
-            // Capture stderr from both processes asynchronously
-            var ffmpegErrorTask = CaptureStdErrorAsync(ffmpegProcess.StandardError, ffmpegErrorBuilder);
-            var opusencErrorTask = CaptureStdErrorAsync(opusencProcess.StandardError, opusencErrorBuilder);
+            // Drain stderr concurrently so a full pipe can't block either process
+            var ffmpegErrorTask = ffmpegProcess.StandardError.ReadToEndAsync();
+            var opusencErrorTask = opusencProcess.StandardError.ReadToEndAsync();
 
             // Pipe ffmpeg stdout -> opusenc stdin
             await ffmpegProcess.StandardOutput.BaseStream.CopyToAsync(opusencProcess.StandardInput.BaseStream);
             opusencProcess.StandardInput.Close();
 
-            // Wait for both processes to exit. Unsure if should await error tasks if i'm already awaiting exits,
-            // but whatever i guess, might as well
-            await Task.WhenAll(
-                ffmpegErrorTask,
-                opusencErrorTask,
-                ffmpegProcess.WaitForExitAsync(),
-                opusencProcess.WaitForExitAsync());
-            
+            await Task.WhenAll(ffmpegErrorTask, opusencErrorTask,
+                ffmpegProcess.WaitForExitAsync(), opusencProcess.WaitForExitAsync());
 
             var success = ffmpegProcess.ExitCode == 0 && opusencProcess.ExitCode == 0;
 
             if (success)
-            {
                 File.Move(tempOutputPath, convParams.OutputPath, overwrite: true);
-            }
             else
-            {
                 TryDelete(tempOutputPath);
-            }
 
-            return (
-                success,
-                ffmpegErrorBuilder.Length > 0 ? ffmpegErrorBuilder.ToString() : null,
-                opusencErrorBuilder.Length > 0 ? opusencErrorBuilder.ToString() : null
-            );
+            return (success, CombineErrors(await ffmpegErrorTask, await opusencErrorTask));
         }
         catch (Exception ex)
         {
             TryKillProcess(ffmpegProcess);
             TryKillProcess(opusencProcess);
             TryDelete(tempOutputPath);
-            return (false, ex.Message, null);
+            return (false, ex.Message);
         }
     }
 
-    private static void TryDelete(string path)
+    static ProcessStartInfo CreateStartInfo(string exe, string[] args, bool pipeStdin)
+    {
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = exe,
+            UseShellExecute = false,
+            RedirectStandardInput = pipeStdin,
+            RedirectStandardOutput = !pipeStdin,
+            RedirectStandardError = true,
+            CreateNoWindow = true
+        };
+
+        foreach (var arg in args)
+            startInfo.ArgumentList.Add(arg);
+
+        return startInfo;
+    }
+
+    static string? CombineErrors(string ffmpegError, string opusencError)
+    {
+        var combined = string.Join(Environment.NewLine,
+            new[] { ffmpegError, opusencError }.Where(e => !string.IsNullOrWhiteSpace(e)).Select(e => e.Trim()));
+
+        return combined.Length > 0 ? combined : null;
+    }
+
+    static void TryKillProcess(Process proc)
+    {
+        try
+        {
+            proc.Kill();
+        }
+        catch
+        {
+            // Already exited
+        }
+    }
+
+    static void TryDelete(string path)
     {
         try
         {
@@ -137,29 +133,6 @@ public static class AudioConverter
         catch
         {
             // Best effort; a stale .part file is harmless
-        }
-    }
-
-    private static async Task CaptureStdErrorAsync(TextReader reader, StringBuilder builder)
-    {
-        var buffer = new char[4096];
-        int charsRead;
-        while ((charsRead = await reader.ReadAsync(buffer, 0, buffer.Length)) > 0)
-        {
-            builder.Append(buffer, 0, charsRead);
-        }
-    }
-
-    private static bool TryKillProcess(Process proc)
-    {
-        try
-        {
-            proc.Kill();
-            return true;
-        }
-        catch
-        {
-            return false;
         }
     }
 }

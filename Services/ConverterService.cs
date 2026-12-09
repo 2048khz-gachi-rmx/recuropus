@@ -61,7 +61,7 @@ public static class ConverterService
 		var inPlace = string.Equals(outputRoot, inputRoot, StringComparison.OrdinalIgnoreCase);
 
 		// Create output directory if missing
-		if (!config.DryRun && !Directory.Exists(outputRoot))
+		if (!config.DryRun)
 		{
 			Directory.CreateDirectory(outputRoot);
 		}
@@ -98,82 +98,48 @@ public static class ConverterService
 		{
 			Log.Information("Converting {count} file(s)...", convQueue.Count);
 
-			var semaphore = new SemaphoreSlim(config.MaxJobs, config.MaxJobs);
-			var tasks = new List<Task>();
-
-			for (var i = 0; i < convQueue.Count; i++)
-			{
-				var (source, dest) = convQueue[i];
-				await semaphore.WaitAsync();
-				var capturedIdx = i;
-
-				var task = Task.Run(async () =>
+			await Parallel.ForEachAsync(
+				convQueue.Select((job, idx) => (job.Source, job.Dest, Index: idx)),
+				new ParallelOptions { MaxDegreeOfParallelism = config.MaxJobs },
+				async (job, _) =>
 				{
 					try
 					{
-						var relSource = source.StartsWith(inputRoot, StringComparison.Ordinal)
-							? source.Substring(inputRoot.Length)
-							: source;
-						var relDest = dest.StartsWith(outputRoot, StringComparison.Ordinal)
-							? dest.Substring(outputRoot.Length)
-							: dest;
+						var relSource = Path.GetRelativePath(inputRoot, job.Source);
+						var relDest = Path.GetRelativePath(outputRoot, job.Dest);
 
 						if (config.DryRun)
 						{
 							Log.Information("[DRY RUN] Encoding {relSource} -> {relDest}", relSource, relDest);
+							return;
+						}
+
+						Log.Information("{idx}/{total}: {relSource}", job.Index + 1, convQueue.Count, relSource);
+
+						// Ensure destination directory exists
+						Directory.CreateDirectory(Path.GetDirectoryName(job.Dest)!);
+
+						var convParams = new ConversionParams(
+							ffmpegPath, opusencPath, job.Source, job.Dest, config.Bitrate);
+
+						var (success, error) = await AudioConverter.Convert(convParams, Log.Debug);
+
+						if (success)
+						{
+							Log.Debug("OK: {relDest}", relDest);
 						}
 						else
 						{
-							Log.Information("{idx}/{total}: {relSource}", capturedIdx + 1, convQueue.Count, relSource);
-
-							// Ensure destination directory exists
-							var destDir = Path.GetDirectoryName(dest)!;
-							if (!Directory.Exists(destDir))
-							{
-								Directory.CreateDirectory(destDir);
-							}
-
-							var progress = new Progress<string>(Log.Debug);
-
-							var convParams = new ConversionParams
-							{
-								FfmpegPath = ffmpegPath,
-								OpusencPath = opusencPath,
-								AlbumArtSize = 640, // TODO: this should be a config
-								Bitrate = config.Bitrate,
-								InputPath = source,
-								OutputPath = dest
-							};
-
-							var (success, ffmpegErr, opusencErr) = await AudioConverter.Convert(convParams, progress);
-
-							if (!success)
-							{
-								if (ffmpegErr != null) Log.Error("ffmpeg error: {error}", ffmpegErr.Trim());
-								if (opusencErr != null) Log.Error("opusenc error: {error}", opusencErr.Trim());
-								Interlocked.Increment(ref failures);
-							}
-							else
-							{
-								Log.Debug("OK: {relDest}", relDest);
-							}
+							Log.Error("Conversion failed: {relSource}: {error}", relSource, error ?? "unknown error");
+							Interlocked.Increment(ref failures);
 						}
 					}
 					catch (Exception ex)
 					{
-						Log.Error(ex, "Conversion failed: {source}", source);
+						Log.Error(ex, "Conversion failed: {source}", job.Source);
 						Interlocked.Increment(ref failures);
 					}
-					finally
-					{
-						semaphore.Release();
-					}
 				});
-
-				tasks.Add(task);
-			}
-
-			await Task.WhenAll(tasks);
 		}
 
 		Log.Information("Done.");
@@ -188,7 +154,7 @@ public static class ConverterService
 		HashSet<string> toConvert, List<(string Source, string Dest)> convQueue)
 	{
 		var fileName = Path.GetFileName(filePath);
-		var ext = Path.GetExtension(filePath).ToLowerInvariant();
+		var ext = Path.GetExtension(filePath);
 
 		if (config.CompiledFileRegex != null && !config.CompiledFileRegex.IsMatch(fileName))
 		{
@@ -212,8 +178,13 @@ public static class ConverterService
 		return 0;
 	}
 
-	static string GetOutputFileName(string filePath) =>
-		Path.GetFileNameWithoutExtension(filePath).Replace("Topic - ", "") + ".opus";
+	static string GetOutputFileName(string filePath)
+	{
+		const string prefix = "Topic - ";
+		var name = Path.GetFileNameWithoutExtension(filePath);
+
+		return (name.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) ? name[prefix.Length..] : name) + ".opus";
+	}
 
 	/// <summary>
 	/// Recursively scan the input directory, building a conversion queue and copying non-audio files.
@@ -277,7 +248,7 @@ public static class ConverterService
 		HashSet<string> toConvert, List<(string Source, string Dest)> convQueue)
 	{
 		var fileName = Path.GetFileName(filePath);
-		var ext = Path.GetExtension(filePath).ToLowerInvariant();
+		var ext = Path.GetExtension(filePath);
 
 		if (config.CompiledFileRegex != null && !config.CompiledFileRegex.IsMatch(fileName))
 		{
@@ -299,10 +270,7 @@ public static class ConverterService
 		}
 		else
 		{
-			var relative = filePath.StartsWith(inputRoot, StringComparison.OrdinalIgnoreCase)
-				? filePath.Substring(inputRoot.Length)
-				: filePath;
-			destPath = Path.Combine(outputRoot, relative);
+			destPath = Path.Combine(outputRoot, Path.GetRelativePath(inputRoot, filePath));
 		}
 
 		if (toConvert.Contains(ext))
@@ -327,9 +295,7 @@ public static class ConverterService
 
 		try
 		{
-			var destDir = Path.GetDirectoryName(destPath)!;
-			if (!Directory.Exists(destDir))
-				Directory.CreateDirectory(destDir);
+			Directory.CreateDirectory(Path.GetDirectoryName(destPath)!);
 			File.Copy(filePath, destPath, true);
 			Log.Debug("[COPY] {fileName}", fileName);
 			return 0;

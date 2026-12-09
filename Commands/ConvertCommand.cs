@@ -126,8 +126,6 @@ public static class ConvertCommand
 				DryRun = parseResult.GetValue(dryRunOption),
 				Flatten = parseResult.GetValue(flattenOption),
 				NoCopy = parseResult.GetValue(noCopyOption),
-				Verbose = verbose,
-				Quiet = quiet,
 				CaseInsensitive = parseResult.GetValue(caseInsensitiveOption)
 			};
 

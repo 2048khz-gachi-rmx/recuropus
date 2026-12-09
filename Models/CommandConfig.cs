@@ -11,26 +11,20 @@ public class CommandConfig
     public required int Bitrate { get; init; }
     public required int MaxJobs { get; init; }
     public required string InputDir { get; init; }
-    public required string OutputDir { get; init; } = DefaultOutputDir;
+    public required string OutputDir { get; init; }
     public required string? FileRegex { get; init; }
     public required string? DirRegex { get; init; }
     public required string? FullRegex { get; init; }
-    public required string Extensions { get; init; } = DefaultExtensions;
+    public required string Extensions { get; init; }
     public required bool DryRun { get; init; }
     public required bool Flatten { get; init; }
     public required bool NoCopy { get; init; }
-    public required bool Verbose { get; init; }
-    public required bool Quiet { get; init; }
     public required bool CaseInsensitive { get; init; }
 
-    public HashSet<string> GetExtensions()
-    {
-        return new HashSet<string>(
-            Extensions.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
-                      .Select(e => "." + e.ToLowerInvariant()),
-            StringComparer.OrdinalIgnoreCase
-        );
-    }
+    public HashSet<string> GetExtensions() =>
+        new(Extensions.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+                      .Select(e => "." + e.TrimStart('.')),
+            StringComparer.OrdinalIgnoreCase);
 
     public Regex? CompiledFileRegex { get; private set; }
     public Regex? CompiledDirRegex { get; private set; }
