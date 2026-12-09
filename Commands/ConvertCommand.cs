@@ -32,7 +32,7 @@ public static class ConvertCommand
 
 		var inDirOption = new Option<string>("--indir", "-i")
 		{
-			Description = "Input directory to recursively scan for audio files.",
+			Description = "Input directory to recursively scan for audio files, or a single audio file to convert.",
 			DefaultValueFactory = _ => Environment.CurrentDirectory
 		};
 
@@ -102,7 +102,7 @@ public static class ConvertCommand
 		rootCommand.Options.Add(quietOption);
 		rootCommand.Options.Add(caseInsensitiveOption);
 
-		rootCommand.SetAction(async (parseResult, ct) =>
+		rootCommand.SetAction(async (parseResult, _) =>
 		{
 			var verbose = parseResult.GetValue(verboseOption);
 			var quiet = parseResult.GetValue(quietOption);

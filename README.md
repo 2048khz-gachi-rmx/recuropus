@@ -20,6 +20,9 @@ recuropus.exe
 # Specify input and output directories
 recuropus.exe -i "C:\Music\Source" -o "C:\Music\Converted"
 
+# Convert a single audio file (output goes to the current directory)
+recuropus.exe -i "C:\Music\track.flac"
+
 # Convert at 320kbps with 10 concurrent jobs
 recuropus.exe -b 320 -j 10
 
@@ -42,8 +45,8 @@ recuropus.exe -fr ".*EPISODE.*" -ip
 | ---------------------------------- | ------------------------------------------------- | ------------------ |
 | `--bitrate`, `-b`                  | Target bitrate in kbps                            | `160`              |
 | `--maxjobs`, `-j`                  | Max simultaneous conversion jobs                  | core count         |
-| `--outdir`, `-o`, `--output`       | Output directory                                  | input folder name  |
-| `--indir`, `-i`                    | Input directory to scan                           | current directory  |
+| `--outdir`, `-o`, `--output`       | Output directory                                  | input folder name, or current directory for a single file |
+| `--indir`, `-i`                    | Input directory to scan, or a single audio file   | current directory  |
 | `--fullregex`, `-p`                | Full path regex filter (overrides file/dir regex) | _(none)_           |
 | `--fileregex`, `-fr`               | Filename regex filter                             | _(none)_           |
 | `--dirregex`, `-dr`                | Directory name regex filter                       | _(none)_           |

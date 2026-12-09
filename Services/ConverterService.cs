@@ -13,27 +13,42 @@ public static class ConverterService
 		if (!File.Exists(ffmpegPath)) ffmpegPath = "ffmpeg";
 		if (!File.Exists(opusencPath)) opusencPath = "opusenc";
 
-		// Normalize input/output directories
-		var inputRoot = Path.GetFullPath(config.InputDir).TrimEnd('/', '\\') + Path.DirectorySeparatorChar;
+		// The input may be a directory (recursive scan) or a single file
+		var inputPath = Path.GetFullPath(config.InputDir);
+		var inputIsFile = File.Exists(inputPath);
 
-		// If output dir was not specified, derive it from the input root's resolved name
-		var outputDir = config.OutputDir;
-		if (string.IsNullOrEmpty(outputDir))
+		if (!inputIsFile && !Directory.Exists(inputPath))
 		{
-			var inputName = Path.GetFileName(inputRoot.TrimEnd('/', '\\'));
-			outputDir = $"./{inputName}";
-		}
-
-		var outputRoot = Path.IsPathRooted(outputDir)
-			? outputDir.TrimEnd('/', '\\') + Path.DirectorySeparatorChar
-			: Path.GetFullPath(outputDir).TrimEnd('/', '\\') + Path.DirectorySeparatorChar;
-
-		// Validate input directory
-		if (!Directory.Exists(inputRoot))
-		{
-			Log.Error("Input directory does not exist: {inputRoot}", inputRoot);
+			Log.Error("Input path does not exist: {inputPath}", inputPath);
 			return;
 		}
+
+		// For a single file, the input root is its parent directory so relative paths still work
+		var inputRoot = inputIsFile
+			? (Path.GetDirectoryName(inputPath) ?? Path.GetPathRoot(inputPath) ?? ".")
+				.TrimEnd('/', '\\') + Path.DirectorySeparatorChar
+			: inputPath.TrimEnd('/', '\\') + Path.DirectorySeparatorChar;
+
+		string outputRoot;
+		if (!string.IsNullOrEmpty(config.OutputDir))
+		{
+			outputRoot = Path.IsPathRooted(config.OutputDir)
+				? config.OutputDir
+				: Path.GetFullPath(config.OutputDir);
+		}
+		else if (inputIsFile)
+		{
+			// Single file: drop the .opus into the current directory
+			outputRoot = Path.GetFullPath(".");
+		}
+		else
+		{
+			// Directory: derive the output dir from the input root's resolved name
+			var inputName = Path.GetFileName(inputRoot.TrimEnd('/', '\\'));
+			outputRoot = Path.GetFullPath($"./{inputName}");
+		}
+
+		outputRoot = outputRoot.TrimEnd('/', '\\') + Path.DirectorySeparatorChar;
 
 		// Create output directory if missing
 		if (!Directory.Exists(outputRoot))
@@ -41,7 +56,7 @@ public static class ConverterService
 			Directory.CreateDirectory(outputRoot);
 		}
 
-		Log.Information("Converting from {inputRoot}", inputRoot);
+		Log.Information("Converting from {inputRoot}", inputIsFile ? inputPath : inputRoot);
 		Log.Information("Converting to {bitrate}kbps ({maxJobs} simultaneous jobs)", config.Bitrate, config.MaxJobs);
 		Log.Information("Output will be placed in {outputRoot}", outputRoot);
 
@@ -49,7 +64,10 @@ public static class ConverterService
 
 		var convQueue = new List<(string Source, string Dest)>();
 
-		RecurseDirectory(inputRoot, outputRoot, inputRoot, config, toConvert, convQueue);
+		if (inputIsFile)
+			QueueSingleFile(inputPath, outputRoot, config, toConvert, convQueue);
+		else
+			RecurseDirectory(inputRoot, outputRoot, inputRoot, config, toConvert, convQueue);
 
 		// Process the conversion queue with job limiting
 		if (convQueue.Count > 0)
@@ -132,6 +150,39 @@ public static class ConverterService
 	}
 
 	/// <summary>
+	/// A single input file was given: queue it for conversion (no copying, no directory recursion).
+	/// </summary>
+	static void QueueSingleFile(string filePath, string outputRoot, CommandConfig config,
+		HashSet<string> toConvert, List<(string Source, string Dest)> convQueue)
+	{
+		var fileName = Path.GetFileName(filePath);
+		var ext = Path.GetExtension(filePath).ToLowerInvariant();
+
+		if (config.CompiledFileRegex != null && !config.CompiledFileRegex.IsMatch(fileName))
+		{
+			Log.Warning("Input file does not match the filename regex: {fileName}", fileName);
+			return;
+		}
+
+		if (config.CompiledFullRegex != null && !config.CompiledFullRegex.IsMatch(fileName))
+		{
+			Log.Warning("Input file does not match the full path regex: {filePath}", filePath);
+			return;
+		}
+
+		if (!toConvert.Contains(ext))
+		{
+			Log.Warning("Input file is not a convertible audio type ({ext}). Add it with -e if intended.", ext);
+			return;
+		}
+
+		convQueue.Add((filePath, Path.Combine(outputRoot, GetOutputFileName(filePath))));
+	}
+
+	static string GetOutputFileName(string filePath) =>
+		Path.GetFileNameWithoutExtension(filePath).Replace("Topic - ", "") + ".opus";
+
+	/// <summary>
 	/// Recursively scan the input directory, building a conversion queue and copying non-audio files.
 	/// </summary>
 	static void RecurseDirectory(string dirPath, string outputRoot, string inputRoot, CommandConfig config,
@@ -207,11 +258,7 @@ public static class ConverterService
 
 		if (shouldConvert)
 		{
-			var newName = Path.GetFileNameWithoutExtension(filePath)
-				.Replace("Topic - ", "")
-				+ ".opus";
-
-			var finalDest = Path.Combine(Path.GetDirectoryName(destPath)!, newName);
+			var finalDest = Path.Combine(Path.GetDirectoryName(destPath)!, GetOutputFileName(filePath));
 			convQueue.Add((filePath, finalDest));
 		}
 		else if (!config.NoCopy)
