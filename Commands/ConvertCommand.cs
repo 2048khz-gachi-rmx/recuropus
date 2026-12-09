@@ -8,9 +8,30 @@ namespace RecurOpus.Commands;
 
 public static class ConvertCommand
 {
+	private static readonly string ExampleBasePath = 
+		OperatingSystem.IsWindows() ? @".\Music\Creed - Human Clay"
+		: OperatingSystem.IsLinux() ? @"/home/larpmaster/Music/FIAB - I Am Sinistar"
+		: OperatingSystem.IsMacOS() ? @"music/The Hotelier - It Never Goes Out"
+		: OperatingSystem.IsFreeBSD() ? @"music/Agartha Is Calling"
+		: /* wtf are you using */ @"music/The Space Warlord Organ Trading Simulator Official Companion Album";
+	
+	private static readonly string Description = $"""
+		Recursively convert audio files to Opus format using ffmpeg and opusenc.
+
+		Examples:
+		  recuropus                            convert everything below the current directory
+		  recuropus -i "music"                 convert a folder (like "{ExampleBasePath}")
+		  recuropus -i "track.flac"            convert a single file (writes track.opus here)
+		  recuropus -i music -o converted      explicit output folder
+		  recuropus -i music -b 320 -j 8       320kbps, 8 jobs at a time
+		  recuropus -i music -d                dry run, nothing is written
+		  recuropus -i music -fr "^\d+ " -ip   only filenames matching a regex, case-insensitive
+		  recuropus -i music -f -nc            flat output, convert only, copy nothing
+		""";
+
 	public static RootCommand BuildCommand()
 	{
-		var rootCommand = new RootCommand("Recursively convert audio files to Opus format using ffmpeg and opusenc.");
+		var rootCommand = new RootCommand(Description);
 
 		var bitrateOption = new Option<int>("--bitrate", "-b")
 		{
