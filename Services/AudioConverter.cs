@@ -7,7 +7,7 @@ namespace RecurOpus.Services;
 public static class AudioConverter
 {
     /// <summary>
-    /// Spawns ffmpeg for decoding, pipes its' stdout to opusenc, and waits for completion.
+    /// Spawns ffmpeg for decoding, pipes its stdout to opusenc, and waits for completion.
     /// </summary>
     /// <returns>Information about the operation's status. If successful, there will be an opus file at outputPath</returns>
     public static async Task<(bool Success, string? FfmpegError, string? OpusencError)> Convert(
@@ -27,7 +27,7 @@ public static class AudioConverter
             "-metadata", "synopsis=",
             "-metadata", "description=",
             "-metadata", "encoder=",
-            "-vsync", "0",
+            "-fps_mode", "passthrough",
             "-c:v", "mjpeg",
             "-vf", $"scale=-1:'min(iw,{convParams.AlbumArtSize})'",
             "-f", "flac",
