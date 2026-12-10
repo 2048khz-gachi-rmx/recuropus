@@ -1,12 +1,12 @@
 use clap::Parser;
 use regex_lite::{Regex, RegexBuilder};
 use std::collections::{HashMap, HashSet};
-use std::io::{Read, Write};
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
 use std::sync::mpsc;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 const ALBUM_ART_SIZE: u32 = 640; // TODO: this should be a config
@@ -28,6 +28,57 @@ fn log(lv: u8, msg: &str) {
     }
 }
 macro_rules! info { ($($t:tt)*) => { log(INFO, &format!($($t)*)) } }
+
+// --- ANSI colors (gated on stdout being a terminal; NO_COLOR respected) ---
+static COLORIZE: OnceLock<bool> = OnceLock::new();
+
+fn colorize() -> bool {
+    *COLORIZE.get_or_init(|| {
+        #[cfg(windows)]
+        enable_vt();
+        std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal()
+    })
+}
+
+/// conhost needs VT processing enabled before it interprets ANSI; Windows Terminal doesn't care.
+#[cfg(windows)]
+fn enable_vt() {
+    const STD_OUTPUT_HANDLE: i32 = -11;
+    const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(nStdHandle: i32) -> *mut core::ffi::c_void;
+        fn GetConsoleMode(hConsoleHandle: *mut core::ffi::c_void, lpMode: *mut u32) -> i32;
+        fn SetConsoleMode(hConsoleHandle: *mut core::ffi::c_void, dwMode: u32) -> i32;
+    }
+    unsafe {
+        let handle = GetStdHandle(STD_OUTPUT_HANDLE);
+        if handle.is_null() {
+            return;
+        }
+        let mut mode = 0u32;
+        if GetConsoleMode(handle, &mut mode) != 0 {
+            SetConsoleMode(handle, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        }
+    }
+}
+
+fn paint(sgr: &str, text: &str) -> String {
+    if colorize() {
+        format!("\x1b[{sgr}m{text}\x1b[0m")
+    } else {
+        text.to_string()
+    }
+}
+
+// sky  ~ rgb(50,150,250)  -> xterm-256 #5f87ff (62)
+fn sky(t: &str) -> String { paint("38;5;62", t) }
+// orange ~ rgb(250,160,70) -> xterm-256 #ffaf5f (215)
+fn orange(t: &str) -> String { paint("38;5;215", t) }
+// serilog console theme: strings cyan, numbers purple, timestamps gray
+fn cyan(t: &str) -> String { paint("36", t) }
+fn purple(t: &str) -> String { paint("35", t) }
+fn gray(t: &str) -> String { paint("90", t) }
 macro_rules! debug { ($($t:tt)*) => { log(DEBUG, &format!($($t)*)) } }
 macro_rules! warn_ { ($($t:tt)*) => { log(WARN, &format!($($t)*)) } }
 macro_rules! error { ($($t:tt)*) => { log(WARN, &format!($($t)*)) } }
@@ -352,7 +403,7 @@ fn convert_file(job: &Job, ctx: &Ctx, total: usize) -> bool {
     }
 
     let index = STARTED.fetch_add(1, Ordering::Relaxed) + 1;
-    info!("{index}/{total}: {rel_source}");
+    info!("{} {}", gray(&format!("[{index}/{total}]")), cyan(&rel_source));
 
     if let Some(parent) = job.dest.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -601,12 +652,13 @@ fn main() {
         let _ = std::fs::create_dir_all(&ctx.output_root);
     }
 
+    let input_display = if is_file { input.display().to_string() } else { input_root.display().to_string() };
     info!(
-        "Converting from {}",
-        if is_file { input.display().to_string() } else { input_root.display().to_string() }
+        "Converting: {} → {}    @ {}",
+        sky(&input_display),
+        orange(&ctx.output_root.display().to_string()),
+        cyan(&format!("{}kbps ({} concurrent jobs)", ctx.config.bitrate, ctx.config.maxjobs))
     );
-    info!("Converting to {}kbps ({} simultaneous jobs)", ctx.config.bitrate, ctx.config.maxjobs);
-    info!("Output will be placed in {}", ctx.output_root.display());
 
     // Phase 1: walk
     let mut walk = Walk::default();
@@ -636,15 +688,20 @@ fn main() {
         std::process::exit(exit as i32);
     }
 
+    // Phase 2+3 preview line (covers both queues, replacing the old per-phase banners)
+    info!(
+        "Transcoding {} files; copying {} files as-is",
+        purple(&walk.conversions.len().to_string()),
+        purple(&walk.copies.len().to_string())
+    );
+
     // Phase 2: copy
     if !walk.copies.is_empty() {
-        info!("Copying {} file(s)...", walk.copies.len());
         failures += run_pool(walk.copies, ctx.config.maxjobs, &ctx, false);
     }
 
     // Phase 3: convert
     if !walk.conversions.is_empty() {
-        info!("Converting {} file(s)...", walk.conversions.len());
         failures += run_pool(walk.conversions, ctx.config.maxjobs, &ctx, true);
     }
 
