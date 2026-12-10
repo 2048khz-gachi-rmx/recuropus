@@ -16,7 +16,6 @@ const DEBUG: u8 = 0;
 const INFO: u8 = 1;
 const WARN: u8 = 2;
 static LEVEL: AtomicU8 = AtomicU8::new(INFO);
-static STARTED: AtomicU32 = AtomicU32::new(0);
 
 fn log(lv: u8, msg: &str) {
     if lv >= LEVEL.load(Ordering::Relaxed) {
@@ -336,32 +335,69 @@ fn run_pool(jobs: Vec<Job>, max: usize, ctx: &Arc<Ctx>, convert: bool) -> u32 {
     if total == 0 {
         return 0;
     }
+
+    // Dry run: nothing is written, so the dispatcher just logs each job in
+    // queue order and is done with it.
+    if ctx.config.dryrun {
+        for j in &jobs {
+            if convert {
+                info!(
+                    "[DRY RUN] Encoding {} -> {}",
+                    rel(&ctx.input_root, &j.source),
+                    rel(&ctx.output_root, &j.dest)
+                );
+            } else {
+                info!("[DRY RUN] Copy {} -> {}", rel(&ctx.input_root, &j.source), j.dest.display());
+            }
+        }
+        return 0;
+    }
+    let workers = max.clamp(1, total);
     let (tx, rx) = mpsc::channel::<Job>();
     let rx = Arc::new(Mutex::new(rx.into_iter()));
+    // free-slot tokens: the dispatcher waits for one before handing out each job,
+    // so progress output is paced by job completion instead of by whichever
+    // worker thread the OS happened to wake first
+    let (slot_tx, slot_rx) = mpsc::channel::<()>();
+    for _ in 0..workers {
+        let _ = slot_tx.send(());
+    }
     let failures = Arc::new(AtomicU32::new(0));
 
-    let threads: Vec<_> = (0..max.clamp(1, total.max(1)))
+    let threads: Vec<_> = (0..workers)
         .map(|_| {
             let rx = Arc::clone(&rx);
             let failures = Arc::clone(&failures);
+            let slot_tx = slot_tx.clone();
             let ctx = Arc::clone(ctx);
             thread::spawn(move || {
                 let ctx = ctx.as_ref();
                 loop {
                     let Some(job) = rx.lock().unwrap().next() else { break };
                     let ok = if convert {
-                        convert_file(&job, ctx, total)
+                        convert_file(&job, ctx)
                     } else {
                         copy_file(&job, ctx)
                     };
                     if !ok {
                         failures.fetch_add(1, Ordering::Relaxed);
                     }
+                    let _ = slot_tx.send(());
                 }
             })
         })
         .collect();
+
+    let mut index = 0;
     for j in jobs {
+        let _ = slot_rx.recv();
+        // the dispatcher logs the job and hands it to the queue, so progress
+        // output is ordered by construction
+        if convert {
+            index += 1;
+            let rel_source = rel(&ctx.input_root, &j.source);
+            info!("{} {}", gray(&format!("[{index}/{total}]")), cyan(&rel_source));
+        }
         let _ = tx.send(j);
     }
     drop(tx);
@@ -373,10 +409,6 @@ fn run_pool(jobs: Vec<Job>, max: usize, ctx: &Arc<Ctx>, convert: bool) -> u32 {
 
 fn copy_file(job: &Job, ctx: &Ctx) -> bool {
     let rel_source = rel(&ctx.input_root, &job.source);
-    if ctx.config.dryrun {
-        info!("[DRY RUN] Copy {rel_source} -> {}", job.dest.display());
-        return true;
-    }
     if let Some(parent) = job.dest.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -392,17 +424,9 @@ fn copy_file(job: &Job, ctx: &Ctx) -> bool {
     }
 }
 
-fn convert_file(job: &Job, ctx: &Ctx, total: usize) -> bool {
+fn convert_file(job: &Job, ctx: &Ctx) -> bool {
     let rel_source = rel(&ctx.input_root, &job.source);
     let rel_dest = rel(&ctx.output_root, &job.dest);
-
-    if ctx.config.dryrun {
-        info!("[DRY RUN] Encoding {rel_source} -> {rel_dest}");
-        return true;
-    }
-
-    let index = STARTED.fetch_add(1, Ordering::Relaxed) + 1;
-    info!("{} {}", gray(&format!("[{index}/{total}]")), cyan(&rel_source));
 
     if let Some(parent) = job.dest.parent() {
         let _ = std::fs::create_dir_all(parent);
