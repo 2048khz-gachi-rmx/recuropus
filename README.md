@@ -9,7 +9,7 @@ Slop-converted from a Luvit application for less hipster technology
 - **Regex filtering**: filter files, directories, or full paths using regex
 - **Non-audio file copying**: copies non-audio files to the output directory
 - **Dry run mode**: preview actions without executing
-- **Native AOT**: single executable. Still depends on ffmpeg and opusenc though
+- **Rust, statically linked**: single self-contained executable, no runtime to install. Still depends on ffmpeg and opusenc though
 
 ## Usage
 

@@ -10,19 +10,19 @@ jobs:
       matrix:
         include:
           - os: windows-latest
-            rid: win-x64
+            target: x86_64-pc-windows-msvc
             binary: recuropus.exe
             artifact_name: recuropus-windows-x64.exe
           - os: ubuntu-latest
-            rid: linux-x64
+            target: x86_64-unknown-linux-gnu
             binary: recuropus
             artifact_name: recuropus-linux-x64
           - os: ubuntu-22.04-arm
-            rid: linux-arm64
+            target: aarch64-unknown-linux-gnu
             binary: recuropus
             artifact_name: recuropus-linux-arm64
           - os: macos-latest
-            rid: osx-arm64
+            target: aarch64-apple-darwin
             binary: recuropus
             artifact_name: recuropus-mac-arm64
 
@@ -31,28 +31,22 @@ jobs:
     steps:
       - uses: actions/checkout@v6
 
-      - name: Setup .NET
-        uses: actions/setup-dotnet@v5
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          dotnet-version: '10.0.x'
+          targets: ${{ matrix.target }}
 
-      - name: Publish
-        run: >
-          dotnet publish
-          -c Release
-          -r ${{ matrix.rid }}
-          -o ./publish
-          --self-contained true
-          -p:PublishSingleFile=true
+      - name: Build
+        run: cargo build --release --target ${{ matrix.target }}
 
       - name: Rename binary
-        run: mv "publish/${{ matrix.binary }}" "publish/${{ matrix.artifact_name }}"
+        run: mv "target/${{ matrix.target }}/release/${{ matrix.binary }}" "${{ matrix.artifact_name }}"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
-          name: recuropus-${{ matrix.rid }}
-          path: publish/${{ matrix.artifact_name }}
+          name: recuropus-${{ matrix.target }}
+          path: ${{ matrix.artifact_name }}
           if-no-files-found: error
 
   release:
