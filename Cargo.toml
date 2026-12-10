@@ -5,7 +5,9 @@ edition = "2021"
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
-regex = "1"
+# regex-lite: ~60KB instead of ~900KB for the full regex crate. No lookarounds
+# (full regex crate has none either), ASCII-only case folding, no unicode classes.
+regex-lite = "0.1"
 
 [profile.release]
 opt-level = "z"

@@ -1,5 +1,5 @@
 use clap::Parser;
-use regex::{Regex, RegexBuilder};
+use regex_lite::{Regex, RegexBuilder};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -126,7 +126,7 @@ struct Walk {
     failures: u32,
 }
 
-fn compile_re(pat: &str, ci: bool) -> Result<regex::Regex, String> {
+fn compile_re(pat: &str, ci: bool) -> Result<Regex, String> {
     RegexBuilder::new(pat)
         .case_insensitive(ci)
         .build()
