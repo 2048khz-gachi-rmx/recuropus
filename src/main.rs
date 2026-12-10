@@ -71,11 +71,10 @@ fn paint(sgr: &str, text: &str) -> String {
     }
 }
 
-// sky  ~ rgb(50,150,250)  -> xterm-256 #5f87ff (62)
-fn sky(t: &str) -> String { paint("38;5;62", t) }
-// orange ~ rgb(250,160,70) -> xterm-256 #ffaf5f (215)
-fn orange(t: &str) -> String { paint("38;5;215", t) }
-// serilog console theme: strings cyan, numbers purple, timestamps gray
+// sky  ~ rgb(50,150,250)  -> xterm-256 #5fafff (75)
+fn sky(t: &str) -> String { paint("38;5;75", t) }
+// orange ~ rgb(250,160,70) -> xterm-256 #ffd787 (222)
+fn orange(t: &str) -> String { paint("38;5;222", t) }
 fn cyan(t: &str) -> String { paint("36", t) }
 fn purple(t: &str) -> String { paint("35", t) }
 fn gray(t: &str) -> String { paint("90", t) }
